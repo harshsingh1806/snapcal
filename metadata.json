@@ -1,0 +1,6 @@
+{
+  "name": "SnapCal",
+  "description": "A minimal, offline-first calorie and micronutrient tracker powered by Gemini Vision photo-to-weight recognition, 125+ Indian foods, barcode scanning, and personalized daily health insights.",
+  "requestFramePermissions": ["camera"],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

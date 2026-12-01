@@ -1,0 +1,42 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>SnapCal — Minimal Calorie &amp; Micronutrient Tracker</title>
+    <meta
+      name="description"
+      content="Count calories, protein, iron, calcium, and micronutrients from food photos, barcodes, and 125+ offline Indian foods—free and stored locally in your browser."
+    />
+    <meta property="og:title" content="SnapCal — Minimal Calorie &amp; Micronutrient Tracker" />
+    <meta
+      property="og:description"
+      content="Snap a photo of dal, roti, or any homemade meal, enter its weight, and track calories, macros, and essential micronutrients privately offline."
+    />
+    <meta property="og:type" content="website" />
+    <meta name="twitter:card" content="summary_large_image" />
+    <base href="/" />
+    <link rel="preconnect" href="https://fonts.googleapis.com" />
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+    <link
+      href="https://fonts.googleapis.com/css2?family=DM+Sans:ital,opsz,wght@0,9..40,400;0,9..40,500;0,9..40,600;1,9..40,400&family=JetBrains+Mono:wght@400;500;600&family=Plus+Jakarta+Sans:wght@500;600;700&display=swap"
+      rel="stylesheet"
+    />
+    <script>
+      (function () {
+        try {
+          var raw = localStorage.getItem('snapcal_v1_profile');
+          if (raw) {
+            var parsed = JSON.parse(raw);
+            if (parsed && parsed.theme === 'dark') {
+              document.documentElement.classList.add('dark');
+            }
+          }
+        } catch (e) {}
+      })();
+    </script>
+  </head>
+  <body class="bg-white text-[#141C18] dark:bg-[#030504] dark:text-[#EFF3F1] antialiased selection:bg-[#346250]/20 selection:text-[#141C18] dark:selection:bg-[#67A88C]/30 dark:selection:text-[#EFF3F1]">
+    <app-root></app-root>
+  </body>
+</html>
