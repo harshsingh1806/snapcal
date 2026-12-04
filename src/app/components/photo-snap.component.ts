@@ -193,12 +193,12 @@ import { IconComponent } from './icon.component';
 
                   <label class="w-full sm:w-auto h-12 px-5 rounded-xl border border-[#141C18]/15 dark:border-white/15 bg-white/20 dark:bg-black/20 backdrop-blur-xs text-sm font-medium text-[#141C18] dark:text-[#EFF3F1] hover:bg-white/65 dark:hover:bg-black/50 inline-flex items-center justify-center gap-2 cursor-pointer whitespace-nowrap">
                     <app-icon name="upload" [size]="17"></app-icon>
-                    <span>Upload Photo</span>
+                    <span>{{ preparingPhoto() ? 'Preparing Photo...' : 'Upload Photo' }}</span>
                     <input
                       type="file"
                       accept="image/*"
-                      capture="environment"
                       class="hidden"
+                      [disabled]="preparingPhoto()"
                       (change)="onFileSelected($event)"
                     />
                   </label>
@@ -248,23 +248,43 @@ import { IconComponent } from './icon.component';
       <!-- STAGE 2: ANALYZING SKELETON -->
       @if (stage() === 'analyzing') {
         <div class="bg-white/12 dark:bg-[#060908]/18 backdrop-blur-[1.5px] border border-[#141C18]/18 dark:border-white/18 rounded-2xl p-6 sm:p-8 space-y-6">
-          <div class="flex items-center gap-4">
-            @if (thumbnailDataUrl()) {
-              <img [src]="thumbnailDataUrl()" alt="Analyzing meal" class="w-16 h-16 rounded-xl object-cover shrink-0" />
-            }
-            <div>
-              <h3 class="font-display text-lg font-semibold text-[#141C18] dark:text-[#EFF3F1]">
-                Identifying foods in your photo...
-              </h3>
-              <p class="text-sm text-[#526059] dark:text-[#9AA8A1]">
-                Detecting dishes and per-100g nutrition profiles so you only have to confirm the weight.
-              </p>
+          <div class="flex flex-col sm:flex-row sm:items-center justify-between gap-4">
+            <div class="flex items-center gap-4">
+              @if (thumbnailDataUrl()) {
+                <img [src]="thumbnailDataUrl()" alt="Analyzing meal" class="w-16 h-16 rounded-xl object-cover shrink-0" />
+              }
+              <div>
+                <div class="flex items-center gap-2">
+                  <h3 class="font-display text-lg font-semibold text-[#141C18] dark:text-[#EFF3F1]">
+                    Identifying foods in your photo...
+                  </h3>
+                  <span class="font-mono tabular-nums text-xs px-2 py-0.5 rounded-lg bg-[#346250]/12 dark:bg-[#67A88C]/18 text-[#346250] dark:text-[#67A88C]">
+                    {{ analyzingSeconds() }}s
+                  </span>
+                </div>
+                <p class="text-sm text-[#526059] dark:text-[#9AA8A1] mt-0.5">
+                  @if (analyzingSeconds() < 10) {
+                    Detecting dishes and per-100g nutrition profiles so you only have to confirm the weight.
+                  } @else if (analyzingSeconds() < 22) {
+                    Still classifying your plate (retrying with fast backup model if busy)...
+                  } @else {
+                    Taking longer than usual due to model load. It will time out automatically shortly, or you can cancel and retry.
+                  }
+                </p>
+              </div>
             </div>
+            <button
+              type="button"
+              (click)="cancelAnalysis()"
+              class="self-start sm:self-center h-10 px-4 rounded-xl border border-[#141C18]/20 dark:border-white/20 bg-white/15 dark:bg-black/20 text-xs font-semibold text-[#141C18] dark:text-[#EFF3F1] hover:bg-white/40 dark:hover:bg-black/40 whitespace-nowrap"
+            >
+              Cancel
+            </button>
           </div>
           <div class="space-y-3">
-            <div class="h-20 rounded-xl bg-[#F1F5F2] dark:bg-[#1E2622] animate-pulse"></div>
-            <div class="h-20 rounded-xl bg-[#F1F5F2] dark:bg-[#1E2622] animate-pulse"></div>
-            <div class="h-14 rounded-xl bg-[#F1F5F2] dark:bg-[#1E2622] animate-pulse w-2/3"></div>
+            <div class="h-20 rounded-xl bg-[#F1F5F2]/60 dark:bg-[#1E2622]/60 animate-pulse"></div>
+            <div class="h-20 rounded-xl bg-[#F1F5F2]/60 dark:bg-[#1E2622]/60 animate-pulse"></div>
+            <div class="h-14 rounded-xl bg-[#F1F5F2]/60 dark:bg-[#1E2622]/60 animate-pulse w-2/3"></div>
           </div>
         </div>
       }
@@ -550,6 +570,8 @@ export class PhotoSnapComponent implements OnDestroy {
 
   readonly stage = signal<'capture' | 'analyzing' | 'confirm-weight'>('capture');
   readonly cameraActive = signal(false);
+  readonly preparingPhoto = signal(false);
+  readonly analyzingSeconds = signal(0);
   readonly previewDataUrl = signal<string | null>(null);
   readonly thumbnailDataUrl = signal<string | null>(null);
   readonly mimeType = signal('image/jpeg');
@@ -561,6 +583,9 @@ export class PhotoSnapComponent implements OnDestroy {
   readonly recognizedItems = signal<RecognizedPhotoFood[]>([]);
 
   private mediaStream: MediaStream | null = null;
+  private analyzeAbort: AbortController | null = null;
+  private analyzeTimer: ReturnType<typeof setInterval> | null = null;
+  private activeRequestId = 0;
 
   readonly draftTotals = computed<NutrientVector>(() => {
     const list = this.recognizedItems();
@@ -573,6 +598,7 @@ export class PhotoSnapComponent implements OnDestroy {
   );
 
   ngOnDestroy(): void {
+    this.abortActiveAnalysis();
     this.stopCamera();
   }
 
@@ -639,6 +665,7 @@ export class PhotoSnapComponent implements OnDestroy {
 
   private async prepareImage(source: File | string): Promise<void> {
     this.errorMsg.set('');
+    this.preparingPhoto.set(true);
     try {
       const compressed = await this.api.compressImage(source);
       this.previewDataUrl.set(compressed.dataUrl);
@@ -646,16 +673,43 @@ export class PhotoSnapComponent implements OnDestroy {
       this.mimeType.set(compressed.mimeType);
     } catch (err) {
       this.errorMsg.set(err instanceof Error ? err.message : 'Failed to process selected image.');
+    } finally {
+      this.preparingPhoto.set(false);
     }
   }
 
+  private stopAnalyzeTimer(): void {
+    if (this.analyzeTimer !== null) {
+      clearInterval(this.analyzeTimer);
+      this.analyzeTimer = null;
+    }
+    this.analyzingSeconds.set(0);
+  }
+
+  private abortActiveAnalysis(): void {
+    this.activeRequestId += 1;
+    if (this.analyzeAbort) {
+      this.analyzeAbort.abort();
+      this.analyzeAbort = null;
+    }
+    this.stopAnalyzeTimer();
+  }
+
+  cancelAnalysis(): void {
+    this.abortActiveAnalysis();
+    this.stage.set('capture');
+    this.errorMsg.set('');
+  }
+
   clearPreview(): void {
+    this.abortActiveAnalysis();
     this.previewDataUrl.set(null);
     this.thumbnailDataUrl.set(null);
     this.errorMsg.set('');
   }
 
   resetFlow(): void {
+    this.abortActiveAnalysis();
     this.stopCamera();
     this.stage.set('capture');
     this.previewDataUrl.set(null);
@@ -667,13 +721,31 @@ export class PhotoSnapComponent implements OnDestroy {
 
   async analyzeCurrentPhoto(): Promise<void> {
     const dataUrl = this.previewDataUrl();
-    if (!dataUrl) return;
+    if (!dataUrl || this.stage() === 'analyzing') return;
+
+    this.abortActiveAnalysis();
+    const reqId = ++this.activeRequestId;
+    const controller = new AbortController();
+    this.analyzeAbort = controller;
 
     this.errorMsg.set('');
+    this.analyzingSeconds.set(0);
     this.stage.set('analyzing');
 
+    this.analyzeTimer = setInterval(() => {
+      this.analyzingSeconds.update((s) => s + 1);
+    }, 1000);
+
     try {
-      const result = await this.api.analyzeMealPhoto(dataUrl, this.mimeType(), this.userNote());
+      const result = await this.api.analyzeMealPhoto(
+        dataUrl,
+        this.mimeType(),
+        this.userNote(),
+        controller.signal
+      );
+
+      if (reqId !== this.activeRequestId) return;
+
       if (!result.items || result.items.length === 0) {
         this.stage.set('capture');
         this.errorMsg.set(
@@ -724,10 +796,19 @@ export class PhotoSnapComponent implements OnDestroy {
       this.recognizedItems.set(mapped);
       this.stage.set('confirm-weight');
     } catch (err) {
+      if (reqId !== this.activeRequestId) return;
       this.stage.set('capture');
+      if (err instanceof Error && err.name === 'AbortError') {
+        return;
+      }
       this.errorMsg.set(
         err instanceof Error ? err.message : 'Unable to analyze meal photo right now.'
       );
+    } finally {
+      if (reqId === this.activeRequestId) {
+        this.analyzeAbort = null;
+        this.stopAnalyzeTimer();
+      }
     }
   }
 

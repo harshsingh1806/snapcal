@@ -4,7 +4,7 @@ import path from 'path';
 import fs from 'fs';
 import { execSync } from 'child_process';
 import { fileURLToPath } from 'url';
-import { GoogleGenAI, Type } from '@google/genai';
+import { GoogleGenAI, ThinkingLevel, Type, type GenerateContentConfig } from '@google/genai';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -43,13 +43,59 @@ function getGeminiClient(): GoogleGenAI {
   });
 }
 
-function normalizeGeminiError(err: unknown): { status: number; message: string } {
+function extractReadableErrorMessage(raw: string): string {
+  const trimmed = raw.trim();
+  if (trimmed.startsWith('{')) {
+    try {
+      const parsed = JSON.parse(trimmed) as { error?: { message?: string }; message?: string };
+      if (parsed?.error?.message) return parsed.error.message;
+      if (parsed?.message) return parsed.message;
+    } catch {
+      // ignore non-JSON error text
+    }
+  }
+  return trimmed;
+}
+
+function isTransientGeminiError(err: unknown): boolean {
   const raw = err instanceof Error ? err.message : String(err);
   const lower = raw.toLowerCase();
+  return (
+    lower.includes('503') ||
+    lower.includes('unavailable') ||
+    lower.includes('high demand') ||
+    lower.includes('overloaded') ||
+    lower.includes('deadline_exceeded') ||
+    lower.includes('timed out') ||
+    lower.includes('timeout') ||
+    lower.includes('econnreset') ||
+    lower.includes('fetch failed') ||
+    lower.includes('429') ||
+    lower.includes('resource_exhausted')
+  );
+}
+
+function normalizeGeminiError(err: unknown): { status: number; message: string } {
+  const raw = err instanceof Error ? err.message : String(err);
+  const readable = extractReadableErrorMessage(raw);
+  const lower = `${raw} ${readable}`.toLowerCase();
+
   if (lower.includes('api_key_invalid') || lower.includes('permission_denied') || lower.includes('not configured')) {
     return {
       status: 403,
       message: 'Gemini API key is missing or invalid. Please check your API key in Settings > Secrets.',
+    };
+  }
+  if (lower.includes('503') || lower.includes('unavailable') || lower.includes('high demand') || lower.includes('overloaded')) {
+    return {
+      status: 503,
+      message: 'Gemini Vision is experiencing temporary high demand right now. Please tap Retry in a few seconds, or use Offline Manual Search.',
+    };
+  }
+  if (lower.includes('timeout') || lower.includes('timed out') || lower.includes('deadline_exceeded') || lower.includes('abort')) {
+    return {
+      status: 504,
+      message: 'Photo classification timed out while waiting for Gemini. Please tap Retry or try a clearer photo.',
     };
   }
   if (lower.includes('resource_exhausted') || lower.includes('429') || lower.includes('quota')) {
@@ -58,9 +104,128 @@ function normalizeGeminiError(err: unknown): { status: number; message: string }
       message: 'Gemini API rate limit reached. Please wait a moment and try again, or log foods offline.',
     };
   }
+  if (lower.includes('not_found') || lower.includes('404')) {
+    return {
+      status: 502,
+      message: 'The vision model is temporarily unreachable. Please try again in a moment.',
+    };
+  }
   return {
     status: 500,
-    message: raw || 'Unexpected error communicating with Gemini.',
+    message: readable || 'Unexpected error communicating with Gemini.',
+  };
+}
+
+function parseJsonResponse<T>(rawText: string | undefined): T {
+  const trimmed = (rawText ?? '').trim();
+  if (!trimmed) {
+    throw new Error('Gemini returned an empty response. Please try again.');
+  }
+  const stripped = trimmed
+    .replace(/^```(?:json)?\s*/i, '')
+    .replace(/\s*```$/i, '')
+    .trim();
+  return JSON.parse(stripped) as T;
+}
+
+function sleep(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+interface ModelAttempt {
+  model: 'gemini-4-hydrogen' | 'gemini-3.1-flash-lite';
+  useLowThinking: boolean;
+  timeoutMs: number;
+}
+
+async function generateJsonWithResilience<T>(
+  ai: GoogleGenAI,
+  contents: Parameters<GoogleGenAI['models']['generateContent']>[0]['contents'],
+  baseConfig: GenerateContentConfig,
+  req: Request
+): Promise<T> {
+  const attempts: ModelAttempt[] = [
+    { model: 'gemini-4-hydrogen', useLowThinking: true, timeoutMs: 18_000 },
+    { model: 'gemini-3.1-flash-lite', useLowThinking: false, timeoutMs: 15_000 },
+    { model: 'gemini-4-hydrogen', useLowThinking: true, timeoutMs: 18_000 },
+  ];
+
+  let clientClosed = false;
+  const onClose = () => {
+    clientClosed = true;
+  };
+  req.once('aborted', onClose);
+
+  let lastError: unknown = null;
+
+  try {
+    for (let i = 0; i < attempts.length; i++) {
+      if (clientClosed) {
+        throw new Error('Request cancelled by client.');
+      }
+
+      const attempt = attempts[i];
+      const controller = new AbortController();
+      const onClientAbort = () => controller.abort(new Error('Client aborted request'));
+      req.once('aborted', onClientAbort);
+
+      const timer = setTimeout(() => {
+        controller.abort(new Error(`Gemini request timed out after ${attempt.timeoutMs}ms`));
+      }, attempt.timeoutMs);
+
+      try {
+        const config: GenerateContentConfig = {
+          ...baseConfig,
+          abortSignal: controller.signal,
+          ...(attempt.useLowThinking
+            ? { thinkingConfig: { thinkingLevel: ThinkingLevel.LOW } }
+            : {}),
+        };
+
+        const response = await ai.models.generateContent({
+          model: attempt.model,
+          contents,
+          config,
+        });
+
+        return parseJsonResponse<T>(response.text);
+      } catch (err) {
+        lastError = err;
+        const canRetry = i < attempts.length - 1 && isTransientGeminiError(err) && !clientClosed;
+        if (!canRetry) {
+          throw err;
+        }
+        const backoffMs = 700 * (i + 1);
+        await sleep(backoffMs);
+      } finally {
+        clearTimeout(timer);
+        req.removeListener('aborted', onClientAbort);
+      }
+    }
+
+    throw lastError ?? new Error('Unable to complete Gemini analysis.');
+  } finally {
+    req.removeListener('aborted', onClose);
+  }
+}
+
+function safeNumber(value: unknown, fallback = 0): number {
+  const n = typeof value === 'number' ? value : Number(value);
+  return Number.isFinite(n) && n >= 0 ? n : fallback;
+}
+
+function sanitizeNutrientVector(raw: Record<string, unknown> | undefined) {
+  return {
+    calories: Math.round(safeNumber(raw?.calories)),
+    protein: +safeNumber(raw?.protein).toFixed(1),
+    iron: +safeNumber(raw?.iron).toFixed(2),
+    calcium: Math.round(safeNumber(raw?.calcium)),
+    carbs: +safeNumber(raw?.carbs).toFixed(1),
+    fat: +safeNumber(raw?.fat).toFixed(1),
+    fiber: +safeNumber(raw?.fiber).toFixed(1),
+    vitaminC: +safeNumber(raw?.vitaminC).toFixed(1),
+    potassium: Math.round(safeNumber(raw?.potassium)),
+    sodium: Math.round(safeNumber(raw?.sodium)),
   };
 }
 
@@ -92,8 +257,12 @@ app.post('/api/analyze-meal', async (req: Request, res: Response) => {
     }
 
     const cleanBase64 = imageBase64.includes(',') ? imageBase64.split(',')[1] : imageBase64;
-    const safeMime = mimeType && mimeType.startsWith('image/') ? mimeType : 'image/jpeg';
+    if (!cleanBase64 || cleanBase64.length < 32) {
+      res.status(400).json({ error: 'The uploaded photo appears empty or invalid. Please select another image.' });
+      return;
+    }
 
+    const safeMime = mimeType && mimeType.startsWith('image/') ? mimeType : 'image/jpeg';
     const ai = getGeminiClient();
 
     const promptText = [
@@ -111,9 +280,21 @@ app.post('/api/analyze-meal', async (req: Request, res: Response) => {
       .filter(Boolean)
       .join('\n');
 
-    const response = await ai.models.generateContent({
-      model: 'gemini-4-hydrogen',
-      contents: {
+    const rawParsed = await generateJsonWithResilience<{
+      mealTitle?: string;
+      mealTypeGuess?: string;
+      items?: Array<{
+        name?: string;
+        hindiAlias?: string;
+        category?: string;
+        estimatedGrams?: number;
+        quickWeights?: Array<{ label?: string; grams?: number }>;
+        per100g?: Record<string, unknown>;
+        note?: string;
+      }>;
+    }>(
+      ai,
+      {
         parts: [
           {
             inlineData: {
@@ -124,7 +305,7 @@ app.post('/api/analyze-meal', async (req: Request, res: Response) => {
           { text: promptText },
         ],
       },
-      config: {
+      {
         systemInstruction:
           'You are an expert clinical nutritionist specializing in Indian and everyday home-cooked food composition (ICMR-NIN / IFCT & USDA). Always return accurate cooked per-100g values with realistic iron, calcium, fiber, potassium, vitamin C, and sodium figures. Never invent zero values for micronutrients when a food naturally contains them.',
         responseMimeType: 'application/json',
@@ -173,11 +354,38 @@ app.post('/api/analyze-meal', async (req: Request, res: Response) => {
           required: ['mealTitle', 'mealTypeGuess', 'items'],
         },
       },
-    });
+      req
+    );
 
-    const parsed = JSON.parse((response.text ?? '{}').trim());
-    res.json(parsed);
+    const sanitizedItems = Array.isArray(rawParsed.items)
+      ? rawParsed.items
+          .filter((item) => item && typeof item.name === 'string' && item.name.trim().length > 0)
+          .slice(0, 20)
+          .map((item) => ({
+            name: String(item.name).trim(),
+            hindiAlias: typeof item.hindiAlias === 'string' ? item.hindiAlias.trim() : '',
+            category: typeof item.category === 'string' ? item.category.trim() : 'Meal',
+            estimatedGrams: Math.max(10, Math.round(safeNumber(item.estimatedGrams, 100))),
+            quickWeights: Array.isArray(item.quickWeights)
+              ? item.quickWeights
+                  .filter((q) => q && typeof q.label === 'string' && safeNumber(q.grams) > 0)
+                  .slice(0, 4)
+                  .map((q) => ({ label: String(q.label).trim(), grams: Math.round(safeNumber(q.grams, 100)) }))
+              : [],
+            per100g: sanitizeNutrientVector(item.per100g),
+            note: typeof item.note === 'string' ? item.note.trim() : '',
+          }))
+      : [];
+
+    res.json({
+      mealTitle: typeof rawParsed.mealTitle === 'string' && rawParsed.mealTitle.trim()
+        ? rawParsed.mealTitle.trim()
+        : 'Snapped Meal',
+      mealTypeGuess: typeof rawParsed.mealTypeGuess === 'string' ? rawParsed.mealTypeGuess.trim() : '',
+      items: sanitizedItems,
+    });
   } catch (err) {
+    if (res.headersSent) return;
     const { status, message } = normalizeGeminiError(err);
     res.status(status).json({ error: message });
   }
@@ -201,9 +409,16 @@ app.post('/api/analyze-label', async (req: Request, res: Response) => {
 
     const ai = getGeminiClient();
 
-    const response = await ai.models.generateContent({
-      model: 'gemini-4-hydrogen',
-      contents: {
+    const parsed = await generateJsonWithResilience<{
+      productName?: string;
+      brand?: string;
+      servingSizeGrams?: number;
+      servingLabel?: string;
+      per100g?: Record<string, unknown>;
+      notes?: string;
+    }>(
+      ai,
+      {
         parts: [
           {
             inlineData: {
@@ -217,7 +432,7 @@ app.post('/api/analyze-label', async (req: Request, res: Response) => {
           },
         ],
       },
-      config: {
+      {
         systemInstruction:
           'You are an accurate OCR nutrition label parser for Indian (FSSAI) and international packaged food labels. Convert kJ to kcal if needed (divide kJ by 4.184) and always normalize the output to per 100g.',
         responseMimeType: 'application/json',
@@ -238,11 +453,19 @@ app.post('/api/analyze-label', async (req: Request, res: Response) => {
           required: ['productName', 'servingSizeGrams', 'servingLabel', 'per100g'],
         },
       },
-    });
+      req
+    );
 
-    const parsed = JSON.parse((response.text ?? '{}').trim());
-    res.json(parsed);
+    res.json({
+      productName: parsed.productName?.trim() || 'Packaged Food',
+      brand: parsed.brand?.trim() || '',
+      servingSizeGrams: Math.max(1, Math.round(safeNumber(parsed.servingSizeGrams, 30))),
+      servingLabel: parsed.servingLabel?.trim() || '1 serving (30g)',
+      per100g: sanitizeNutrientVector(parsed.per100g),
+      notes: parsed.notes?.trim() || '',
+    });
   } catch (err) {
+    if (res.headersSent) return;
     const { status, message } = normalizeGeminiError(err);
     res.status(status).json({ error: message });
   }
@@ -293,10 +516,10 @@ Provide a warm, practical, non-judgmental nutrition review tailored to everyday 
 2. Two brief highlights of what went well today.
 3. Three specific, actionable suggestions (mentioning familiar foods like curd, paneer, lemon/amla for iron absorption, roasted chana, leafy sabzis, guava, buttermilk, or portion balance) focusing on their largest nutrient gaps or excesses.`;
 
-    const response = await ai.models.generateContent({
-      model: 'gemini-4-hydrogen',
-      contents: prompt,
-      config: {
+    const parsed = await generateJsonWithResilience<Record<string, unknown>>(
+      ai,
+      prompt,
+      {
         systemInstruction:
           'You are a supportive, evidence-based nutrition coach familiar with Indian home-cooked meals. Keep advice concise, grounded in the exact numbers provided, and free of medical diagnoses.',
         responseMimeType: 'application/json',
@@ -324,11 +547,12 @@ Provide a warm, practical, non-judgmental nutrition review tailored to everyday 
           required: ['summary', 'highlights', 'tips'],
         },
       },
-    });
+      req
+    );
 
-    const parsed = JSON.parse((response.text ?? '{}').trim());
     res.json(parsed);
   } catch (err) {
+    if (res.headersSent) return;
     const { status, message } = normalizeGeminiError(err);
     res.status(status).json({ error: message });
   }
